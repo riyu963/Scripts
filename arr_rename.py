@@ -61,8 +61,10 @@ File names
   Without --parse the parser isn't asked at all.
 
 Irregular renames
-  If the new name would lose something the current folder name has (its year, an id tag or the
-  title), the arr is probably missing some information. The rename is marked IRREGULAR and only
+  If the new name would lose something the current folder name has (its year, its title, or its
+  only id tag, which the arr leaves out when it has no id), or has an empty id tag ({tmdb-}), the
+  arr is probably missing some information. A switch to another id tag ({tmdb-...} becoming
+  {imdb-...}) isn't irregular. The rename is marked IRREGULAR and only
   done with --interactive or --force
 
 Options
@@ -337,7 +339,8 @@ def passed_over(folder: str, expected: str) -> tuple[str, ...]:
 def problems(folder: str, expected: str, item: dict, ignore_case: bool = False,
              ignore_punctuation: bool = False) -> tuple[list[str], list[str]]:
     """Compare `folder` with the arr's `expected` name. Returns two lists: what's wrong with the
-    current name, and what the new name would lose (which makes the rename irregular). Both are
+    current name, and what the new name would lose, or an id it leaves blank (which makes the rename
+    irregular). Both are
     empty if the names match. With `ignore_case`, a difference only in capitals doesn't count, and
     with `ignore_punctuation`, neither does one only in special characters (see unpunctuated)."""
     a, b = (unpunctuated(folder), unpunctuated(expected)) if ignore_punctuation else (folder, expected)
@@ -366,7 +369,8 @@ def problems(folder: str, expected: str, item: dict, ignore_case: bool = False,
         irregular.append("the new name has no title")
     if year is not None and want_year is None:
         irregular.append(f"the new name drops the year {year}")
-    irregular += [f"the new name drops the {k} id {v}" for k, v in ids.items() if k not in want_ids]
+    if ids and not want_ids:  # the arr leaves out an id tag it has no id for: the id went blank
+        irregular += [f"the new name drops the {k} id {v}" for k, v in ids.items()]
     irregular += [f"the new name has an empty {k} id" for k, v in want_ids.items() if not v]
     return out or ["formatted differently"], irregular
 
