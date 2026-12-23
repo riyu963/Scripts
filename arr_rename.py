@@ -1232,7 +1232,7 @@ def run(args, name: str | None, modes: str) -> int:
             print(f"    CAN'T RENAME: {m.blocker}")
         elif m.irregular:
             print(f"    IRREGULAR: {'; '.join(m.irregular)}")
-        if m.problems and not m.blocker and not m.files and not m.skipped:  # renamed, but none of its files need to be
+        if m.problems and not m.blocker and not (m.files or m.unsure or m.skipped):  # renamed, but none of its files need to be
             print("    files: already named correctly")
         for _, old, new in m.files:  # every file, however many, so the log has them all
             print(f"    FILE {old}\n      -> {new}")
@@ -1449,7 +1449,7 @@ def run(args, name: str | None, modes: str) -> int:
             if m.files and not folder:  # a renamed folder's files are counted with it
                 counts[2] += 1
                 counts[3] += len(m.files)
-            if m.unsure:
+            if m.unsure and not (folder and m.irregular):  # (nor an irregular folder's: they're counted with it, as --apply does)
                 need[2] += 1
                 need[3] += len(m.unsure)
     summary = []
@@ -1728,16 +1728,27 @@ def discord_diff(old: str, new: str, groups=(), note: str = "", limit: int | Non
     note = (note if len(note) <= 150 else note[:149] + "…") + "\n" if note else ""  # 150 still fits with the above
     body = "" if old == new else f"- {line(old)}\n+ {line(new)}"
     room = 1024 - len(note) - len("```diff\n\n```") - len("\n… and 9999 more files")
-    for label, files in groups:
-        if not files:
-            continue
-        body += ("\n" if body else "") + label
-        for n, (o, nw) in enumerate(files):
-            pair = f"\n- {line(o)}\n+ {line(nw)}"
-            if n == limit or len(body) + len(pair) > room:
-                body += f"\n… and {len(files) - n} more files"
+    groups = [(label, [f"\n- {line(o)}\n+ {line(n)}" for o, n in files]) for label, files in groups if files]
+    left, shown = sum(len(pairs) for _, pairs in groups), False  # (files not listed yet; whether a label is in yet)
+    for label, pairs in groups:
+        head = ("\n" if body else "") + label
+        if len(body) + len(head) + (len(pairs[0]) if shown else 0) > room:  # (a later label only goes in with a file)
+            break
+        body, shown = body + head, True
+        fit = 0
+        for pair in pairs[:limit]:
+            if len(body) + len(pair) > room:
                 break
-            body += pair
+            body, fit = body + pair, fit + 1
+        left -= fit
+        if fit < len(pairs):
+            more = f"\n… and {len(pairs) - fit} more files"
+            if fit != limit or len(body) + len(more) > room:  # full: one line, below, for all that's left
+                break
+            body += more
+            left -= len(pairs) - fit
+    if left:
+        body += f"\n… and {left} more files"
     return f"{note}```diff\n{body}\n```"
 
 
