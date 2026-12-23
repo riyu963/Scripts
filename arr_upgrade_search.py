@@ -237,13 +237,11 @@ def when(text: str | None) -> datetime.datetime | None:
 
 
 def released(item: dict, app: str) -> datetime.date | None:
-    """When a movie came out (the earliest of in cinemas, digitally and on disc; else 1 January of its year),
-    or a series' first episode aired (else 1 January of its year)."""
+    """When a movie came out (the earliest of in cinemas, digitally and on disc), or a series' first
+    episode aired; None if the arr has no date for it."""
     dates = [d for d in (day(item.get(k)) for k in (("inCinemas", "digitalRelease", "physicalRelease") if app == "radarr"
                                                      else ("firstAired",))) if d]
-    if dates:
-        return min(dates)
-    return datetime.date(item["year"], 1, 1) if item.get("year") else None
+    return min(dates) if dates else None
 
 
 def quality(f: dict | None) -> str:
@@ -320,6 +318,7 @@ class Library:
         self.profiles = arr.quality_profiles()
         self.items = arr.get("/api/v3/series" if app == "sonarr" else "/api/v3/movie")
         self.too_new = self.no_date = 0  # (how many the age limit left out: see eligible)
+        self.unlisted: list[dict] = []  # (see eligible)
         self._queue = None  # (see queue)
         self.held_downloads: dict[int, set] = {}  # (each one queued gave, its downloads in the queue)
 
@@ -475,16 +474,18 @@ class Library:
         latest = datetime.date.today() - datetime.timedelta(days=age)  # (age 5 on the 20th: released the 15th or before)
         monitored = limits.get("monitored") or "yes"
         out, self.too_new, self.no_date = [], 0, 0  # (see the age limit below)
+        self.unlisted = []  # (within the limits, but not on the wanted list, or not any more)
         for item in self.items:
             tags = set(item.get("tags") or [])
             when = released(item, self.app)
             if monitored != "any" and bool(item.get("monitored")) != (monitored == "yes"):
                 continue
-            if wanted is not None and item["id"] not in wanted:
-                continue
             if not (self.out(item) or limits.get("mode") == "missing") or want and not tags & want or tags & unwanted:
                 continue
             if profiles and item.get("qualityProfileId") not in profiles:
+                continue
+            if wanted is not None and item["id"] not in wanted:
+                self.unlisted.append(item)
                 continue
             if age and (when is None or when > latest):  # (one with no date can't be known to be old enough)
                 self.too_new += when is not None  # (counted only here, so these passed every other limit)
@@ -968,6 +969,7 @@ def run(args, app: str, name: str | None) -> int:
                     save_fails()
                 took(going, what, grabs)
             else:
+                took(going, what, grabs)  # (one of its searches failed, but another may have grabbed something)
                 why = failed_search(going["id"], what, status)
                 print(f"    FAILED: {why}")
                 problems.append(why)
@@ -994,12 +996,15 @@ def run(args, app: str, name: str | None) -> int:
     if made:
         print(f"Made the search tag {limits['tag'].lower()!r} (nothing has it yet)")
     untagged = [i for i in pool if tag not in (i.get("tags") or [])]
+    # (ones searched earlier this turn that have left the wanted list since, as they were upgraded: their tag comes off
+    # with the rest, or one that's back on the list later would count as searched already)
+    gone = [i["id"] for i in lib.unlisted if tag in (i.get("tags") or [])]
     rotated = bool(pool) and not untagged
     if rotated:  # every one searched: take the tag off them and start over
         print(f"Every one of the {plural(len(pool), lib.noun, lib.nouns)} has been searched: starting over")
         if args.apply:
             try:
-                lib.retag([i["id"] for i in pool], tag, "remove")
+                lib.retag([i["id"] for i in pool] + gone, tag, "remove")
             except OSError as e:
                 return failed(f"couldn't take the {limits['tag']} tag off: {e}")
         untagged = pool
@@ -1036,18 +1041,18 @@ def run(args, app: str, name: str | None) -> int:
         print(f"    SEARCH {what}")
         try:
             status, grabs, unfinished = lib.search(item, (wanted or {}).get(item["id"]) or None, SEARCH_WAIT * 60)
-            if status != "completed":  # only one whose search finished is tagged
-                if status == "timeout":  # the arr's falling behind: the rest waits for the next run, which finishes this one
-                    stopped = what
-                    print(f"    still searching after {SEARCH_WAIT} min: tagged once it's finished, and the run stops here")
-                    state[prefix + SEARCHING] = unfinished
-                    save_state(state_path, state)
-                else:
-                    why = failed_search(item["id"], what, status)
-                    print(f"    FAILED: {why}")
-                    problems.append(why)
-                    continue
-            else:
+            if status == "timeout":  # the arr's falling behind: the rest waits for the next run, which finishes this one
+                stopped = what
+                print(f"    still searching after {SEARCH_WAIT} min: tagged once it's finished, and the run stops here")
+                state[prefix + SEARCHING] = unfinished
+                save_state(state_path, state)
+            took(item, what, grabs)  # (whatever happens next: what a search that failed or is still going had grabbed, too)
+            if status not in ("completed", "timeout"):
+                why = failed_search(item["id"], what, status)
+                print(f"    FAILED: {why}")
+                problems.append(why)
+                continue
+            if not stopped:  # only one whose search finished is tagged
                 lib.retag([item["id"]], tag, "add")  # (searched, whatever it found)
                 if fails.pop(str(item["id"]), None) is not None:
                     save_fails()
@@ -1057,18 +1062,17 @@ def run(args, app: str, name: str | None) -> int:
             if len(problems) >= 3 and not searched:  # the arr isn't answering: stop rather than keep trying
                 break
             continue
-        took(item, what, grabs)  # (what a search still going had grabbed by then, too)
         if stopped:
             break
         searched.append(what)
     remaining = max(0, len(untagged) - len(searched) - len([i for i in untagged if i["id"] in gave_up])
                     + (finished is not None))  # (the last run's one was tagged before untagged was counted)
     untag_failed = ""
-    if args.apply and pool and not remaining and not stopped:
+    if args.apply and (pool or gone) and not remaining and not stopped:
         # the run that searches the last of them takes the tag off them all, as arr_rename.py does, so the next run starts
         # a new turn from the top, and ones added since are just part of it, rather than all each run searches
         try:
-            lib.retag([i["id"] for i in pool], lib.tag_id(limits["tag"], make=True), "remove")
+            lib.retag([i["id"] for i in pool] + gone, lib.tag_id(limits["tag"], make=True), "remove")
             rotated = True
             print(f"Searched the last of them: the {limits['tag']} tag is off them all, so the next run starts over")
         except OSError as e:
